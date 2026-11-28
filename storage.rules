@@ -32,6 +32,16 @@ service firebase.storage {
     // its prefix (chats/{chatId}/{timestamp}_{name}, see useMessageComposer.js)
     // — never nested — so a single-segment wildcard is enough to let us regex
     // the filename itself, which `{allPaths=**}` (a path list) couldn't do.
+    // Current app uploads to chats/{chatId}/{uid}/{timestamp}_{name} — the
+    // uploader's own uid as a folder, so only they can write there.
+    match /chats/{chatId}/{uid}/{fileName} {
+      allow read: if request.auth != null && request.auth.uid in chatId.split('_');
+      allow write: if request.auth != null && request.auth.uid == uid &&
+        request.auth.uid in chatId.split('_') && withinSizeLimit() && !isDangerousFile(fileName) &&
+        !firestore.exists(/databases/(default)/documents/blocks/$(chatId.split('_')[0])/list/$(chatId.split('_')[1])) &&
+        !firestore.exists(/databases/(default)/documents/blocks/$(chatId.split('_')[1])/list/$(chatId.split('_')[0]));
+    }
+    // Older uploads (before July 2026) used the flat chats/{chatId}/{fileName}.
     match /chats/{chatId}/{fileName} {
       allow read: if request.auth != null && request.auth.uid in chatId.split('_');
       allow write: if request.auth != null &&

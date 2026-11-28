@@ -11,13 +11,25 @@ service cloud.firestore {
     function isRoomMember(roomId) {
       return exists(/databases/$(database)/documents/rooms/$(roomId)/members/$(request.auth.uid));
     }
-    // moderationStatus / moderationReason are written only by the Cloud Vision
-    // Cloud Function (Admin SDK, bypasses rules). Clients may never set them on
-    // create, nor change them afterwards — otherwise a sender could mark their
-    // own photo "approved" and skip moderation entirely.
+    // The client sends moderationStatus itself on create: "pending" for photo
+    // messages (the Cloud Vision function later sets approved/flagged via the
+    // Admin SDK) and "approved" for everything else (text, GIFs, files, voice).
+    // So on create a photo message (non-empty photoUrls, not a GIF) must be
+    // "pending"; nothing else may claim more than "approved". moderationReason
+    // is function-only. After create, clients can never change either field —
+    // otherwise a sender could flip their own flagged photo to "approved".
+    function hasPhotos() {
+      return request.resource.data.get('isGif', false) != true &&
+        ((request.resource.data.get('photoUrls', []) is list &&
+          request.resource.data.get('photoUrls', []).size() > 0) ||
+         (request.resource.data.get('photoUrl', null) is string &&
+          request.resource.data.get('photoUrl', '').size() > 0));
+    }
     function noModerationFields() {
-      return !('moderationStatus' in request.resource.data) &&
-             !('moderationReason' in request.resource.data);
+      return !('moderationReason' in request.resource.data) &&
+        (hasPhotos()
+          ? request.resource.data.get('moderationStatus', null) == 'pending'
+          : request.resource.data.get('moderationStatus', 'approved') in ['pending', 'approved']);
     }
     function moderationUnchanged() {
       return request.resource.data.get('moderationStatus', null) == resource.data.get('moderationStatus', null) &&
@@ -28,17 +40,22 @@ service cloud.firestore {
       allow read: if resource.data.private == false || request.auth.uid == userId;
       // Defense in depth alongside the client-side age gate — a numeric 18+ age and
       // an explicit ageVerified flag must be present on every profile write.
-      // `role` is privileged (watchReplays trusts role == "admin"), so clients
-      // can never set or change it — grant admin only via the Firebase console
-      // or the Admin SDK.
+      // `role` (admin/creator) and `plan` (free/pro/creator) are privileged —
+      // watchReplays trusts role == "admin" and the client unlocks paid features
+      // from both — so clients can never add or change them. Grant them only via
+      // the Firebase console or the Admin SDK. Dropping them is allowed because
+      // the profile page saves with a full overwrite that omits them.
       allow create: if request.auth != null && request.auth.uid == userId &&
         request.resource.data.age is number && request.resource.data.age >= 18 &&
         request.resource.data.ageVerified == true &&
-        !('role' in request.resource.data);
+        !('role' in request.resource.data) && !('plan' in request.resource.data);
       allow update: if request.auth != null && request.auth.uid == userId &&
         request.resource.data.age is number && request.resource.data.age >= 18 &&
         request.resource.data.ageVerified == true &&
-        request.resource.data.get('role', null) == resource.data.get('role', null);
+        (request.resource.data.get('role', null) == null ||
+         request.resource.data.get('role', null) == resource.data.get('role', null)) &&
+        (request.resource.data.get('plan', null) == null ||
+         request.resource.data.get('plan', null) == resource.data.get('plan', null));
       allow delete: if request.auth != null && request.auth.uid == userId;
     }
 
@@ -130,7 +147,7 @@ service cloud.firestore {
         request.auth.uid in chatId.split('_') && userId in chatId.split('_') &&
         !isBlockedPair(chatId) &&
         request.resource.data.keys().hasOnly(['name', 'avatar', 'otherId', 'last']) &&
-        request.resource.data.otherId == request.auth.uid;
+        request.resource.data.get('otherId', request.auth.uid) == request.auth.uid;
       allow update: if request.auth != null && request.auth.uid != userId &&
         request.auth.uid in chatId.split('_') && userId in chatId.split('_') &&
         !isBlockedPair(chatId) &&

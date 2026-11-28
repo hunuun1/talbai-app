@@ -4,7 +4,7 @@
 import { test, before, after, beforeEach } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment, assertSucceeds, assertFails } from '@firebase/rules-unit-testing';
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, addDoc, collection } from 'firebase/firestore';
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, addDoc, collection, serverTimestamp, runTransaction } from 'firebase/firestore';
 import { ref, uploadBytes } from 'firebase/storage';
 
 let env;
@@ -57,7 +57,8 @@ test('profile: existing admin keeps role on normal edits', async () => {
 // ---- 2. moderation bypass
 test('chat: sending normal text/photo messages still works', async () => {
   await assertSucceeds(addDoc(collection(db(A), `chats/${CHAT}/messages`), { from: A, text: 'yo', photoUrl: '', ts: 2 }));
-  await assertSucceeds(addDoc(collection(db(B), `chats/${CHAT}/messages`), { from: B, text: '', photoUrl: 'p', ts: 2 }));
+  await assertSucceeds(addDoc(collection(db(B), `chats/${CHAT}/messages`), { from: B, text: '', photoUrl: 'p', ts: 2, moderationStatus: 'pending' }));
+  await assertFails(addDoc(collection(db(B), `chats/${CHAT}/messages`), { from: B, text: '', photoUrl: 'p', ts: 2 }));
 });
 test('chat: cannot create a message pre-approved', async () => {
   await assertFails(addDoc(collection(db(A), `chats/${CHAT}/messages`), { from: A, photoUrl: 'p', moderationStatus: 'approved' }));
@@ -126,4 +127,80 @@ test('storage chats/: unchanged behaviour', async () => {
   await assertSucceeds(uploadBytes(ref(st(A), `chats/${CHAT}/1_photo.jpg`), f, { contentType: 'image/jpeg' }));
   await assertFails(uploadBytes(ref(st(A), `chats/${CHAT}/1_x.exe`), f));
   await assertFails(uploadBytes(ref(st(C), `chats/${CHAT}/1_photo.jpg`), f, { contentType: 'image/jpeg' }));
+});
+
+// ---- Replays of the live client's exact writes (from talbai.app's bundle,
+// ChatPage / RoomPage / HomePage / ProfilePage / lastMessage / moderation).
+const chatMsg = (from, { photos = [], gif = false } = {}) => ({
+  from, senderName: 'X', senderAvatar: null, text: photos.length ? '' : 'hello', photoUrls: photos, photoUrl: null,
+  isGif: gif, fileUrl: null, fileName: null, fileSize: null, fileType: null, audioUrl: null, audioDuration: null,
+  location: null, ts: serverTimestamp(), moderationStatus: photos.length && !gif ? 'pending' : 'approved',
+});
+const lastMessage = (d, chatId, text, from) => {
+  const [a, b] = chatId.split('_');
+  const m = { last: { text, ts: serverTimestamp(), from } };
+  return Promise.all([setDoc(doc(d, `chatIndex/${a}/items/${chatId}`), m, { merge: true }),
+                      setDoc(doc(d, `chatIndex/${b}/items/${chatId}`), m, { merge: true })]);
+};
+
+test('app: profile page save (full overwrite)', async () => {
+  const p = { name: 'Bob', age: 30, bio: '', avatar: '🌟', modes: ['dating'], offering: '', hiddenFromSearch: false, ageVerified: true, private: false, uid: B };
+  await assertSucceeds(setDoc(doc(db(B), `profiles/${B}`), p));
+  await assertSucceeds(setDoc(doc(db(B), `profiles/${B}`), { ...p, bio: 'changed' }));
+  await assertFails(setDoc(doc(db(B), `profiles/${B}`), { ...p, plan: 'pro' }));
+});
+test('app: "Say hi" connect flow (HomePage)', async () => {
+  const d = db(C), chatId = [A, C].sort().join('_');
+  await assertSucceeds(runTransaction(d, async (tx) => {
+    const ref = doc(d, `chats/${chatId}`);
+    if (!(await tx.get(ref)).exists()) tx.set(ref, { createdAt: serverTimestamp(), pair: [A, C].sort() });
+  }));
+  await assertSucceeds(addDoc(collection(d, `chats/${chatId}/messages`), { from: C, text: 'Hi!', photoUrl: null, ts: serverTimestamp() }));
+  await assertSucceeds(Promise.all([
+    setDoc(doc(d, `chatIndex/${C}/items/${chatId}`), { otherId: A, name: 'Alice', avatar: '🌟' }, { merge: true }),
+    setDoc(doc(d, `chatIndex/${A}/items/${chatId}`), { otherId: C, name: 'Carol', avatar: '🦁' }, { merge: true }),
+  ]));
+  await assertSucceeds(lastMessage(d, chatId, 'Hi!', C));
+});
+test('app: send text, photo, GIF in 1:1 chat + preview update', async () => {
+  await assertSucceeds(addDoc(collection(db(A), `chats/${CHAT}/messages`), chatMsg(A)));
+  await assertSucceeds(addDoc(collection(db(A), `chats/${CHAT}/messages`), chatMsg(A, { photos: ['u1'] })));
+  await assertSucceeds(addDoc(collection(db(A), `chats/${CHAT}/messages`), chatMsg(A, { photos: ['g'], gif: true })));
+  await assertSucceeds(lastMessage(db(A), CHAT, '📷 Photo', A));
+});
+test('app: preview update when the other side deleted the chat', async () => {
+  await env.withSecurityRulesDisabled((ctx) => deleteDoc(doc(ctx.firestore(), `chatIndex/${B}/items/${CHAT}`)));
+  await assertSucceeds(lastMessage(db(A), CHAT, 'still here?', A));
+});
+test('app: cannot sneak a photo through as "approved"', async () => {
+  await assertFails(addDoc(collection(db(A), `chats/${CHAT}/messages`), { ...chatMsg(A, { photos: ['u1'] }), moderationStatus: 'approved' }));
+  await assertFails(addDoc(collection(db(A), `chats/${CHAT}/messages`), { ...chatMsg(A), moderationStatus: 'flagged' }));
+});
+test('app: edit, soft-delete, react, mark opened, set theme, delete chat', async () => {
+  await assertSucceeds(updateDoc(doc(db(A), `chats/${CHAT}/messages/m2`), { text: 'edit', editedAt: serverTimestamp() }));
+  await assertSucceeds(updateDoc(doc(db(A), `chats/${CHAT}/messages/m1`), { deleted: true, text: '', photoUrls: [], photoUrl: null, audioUrl: null, videoUrl: null, fileUrl: null, fileName: null, fileSize: null, fileType: null, replyTo: null, location: null }));
+  await assertSucceeds(updateDoc(doc(db(B), `chats/${CHAT}/messages/m2`), { [`reactions.${B}`]: '😂' }));
+  await assertSucceeds(updateDoc(doc(db(B), `chats/${CHAT}/messages/m2`), { [`reactions.${B}`]: null }));
+  await assertSucceeds(setDoc(doc(db(B), `chatIndex/${B}/items/${CHAT}`), { lastOpenedAt: serverTimestamp() }, { merge: true }));
+  await assertSucceeds(updateDoc(doc(db(B), `chatIndex/${B}/items/${CHAT}`), { themeColor: '#2563EB' }));
+  await assertSucceeds(deleteDoc(doc(db(B), `chatIndex/${B}/items/${CHAT}`)));
+});
+test('app: block + report', async () => {
+  await assertSucceeds(setDoc(doc(db(B), `blocks/${B}/list/${A}`), { createdAt: serverTimestamp() }));
+  await assertSucceeds(addDoc(collection(db(B), 'reports'), { reporterUid: B, reportedUid: A, reason: 'spam', chatId: CHAT, status: 'open', createdAt: serverTimestamp() }));
+  await assertFails(addDoc(collection(db(A), `chats/${CHAT}/messages`), chatMsg(A)));
+});
+test('app: room create + member posts text and photo', async () => {
+  await assertSucceeds(addDoc(collection(db(A), 'rooms'), { ownerUid: A, ownerName: 'A', title: 't', description: '', priceCents: 0, currency: 'usd', category: 'x', isPrivate: false, memberCount: 0, createdAt: serverTimestamp() }));
+  const rm = (photos) => ({ from: A, senderName: 'A', senderAvatar: null, text: photos.length ? '' : 'hi', photoUrls: photos, photoUrl: null, isGif: false, videoUrl: null, fileUrl: null, fileName: null, fileSize: null, fileType: null, audioUrl: null, audioDuration: null, location: null, ts: serverTimestamp(), moderationStatus: photos.length ? 'pending' : 'approved' });
+  await assertSucceeds(addDoc(collection(db(A), 'rooms/r1/messages'), rm([])));
+  await assertSucceeds(addDoc(collection(db(A), 'rooms/r1/messages'), rm(['u'])));
+  await assertSucceeds(updateDoc(doc(db(A), 'rooms/r1/messages/rm2'), { text: 'e', editedAt: serverTimestamp() }));
+  await assertSucceeds(updateDoc(doc(db(C), 'rooms/r1/messages/rm2'), { deleted: true, text: '', photoUrls: [], videoUrl: null, fileUrl: null, audioUrl: null }));
+});
+test('app: chat upload path chats/{chat}/{uid}/{file}', async () => {
+  const f = new Uint8Array([1]);
+  await assertSucceeds(uploadBytes(ref(st(A), `chats/${CHAT}/${A}/123_photo.jpg`), f, { contentType: 'image/jpeg' }));
+  await assertFails(uploadBytes(ref(st(A), `chats/${CHAT}/${B}/123_photo.jpg`), f, { contentType: 'image/jpeg' }));
+  await assertFails(uploadBytes(ref(st(A), `chats/${CHAT}/${A}/123_x.exe`), f));
 });
