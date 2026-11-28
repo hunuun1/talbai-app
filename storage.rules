@@ -1,0 +1,51 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Backstops the client's own MAX_RAW_PHOTO_BYTES/MAX_VIDEO_BYTES/MAX_FILE_BYTES
+    // checks (useMessageComposer.js) — photos always land far under this since
+    // they're compressed before upload, but video/file upload close to their
+    // real size (up to 50MB each), so the rule has to cover that ceiling too.
+    // It's what actually stops someone from bypassing the JS check and
+    // pushing arbitrarily large files straight at Storage.
+    function withinSizeLimit() {
+      return request.resource.size < 50 * 1024 * 1024;
+    }
+
+    // Mirrors DANGEROUS_EXTENSIONS in useMessageComposer.js — the client
+    // check alone is trivially bypassed by anyone calling the Storage API
+    // directly, so this is the real enforcement, not just a UX nicety.
+    function isDangerousFile(fileName) {
+      return fileName.matches('(?i).*[.](exe|msi|bat|cmd|sh|ps1|vbs|jar|apk|app|dmg|pkg|deb|rpm|com|scr|jse|wsf|cpl|msix|appx)$');
+    }
+
+    // users/ is publicly readable (profile pictures), so it only accepts
+    // images, capped at 10MB — otherwise anyone signed in could use the app's
+    // bucket to publicly host arbitrary files, executables included.
+    match /users/{userId}/{allPaths=**} {
+      allow read: if true;
+      allow write: if request.auth != null && request.auth.uid == userId &&
+        (request.resource == null ||
+         (request.resource.size < 10 * 1024 * 1024 &&
+          request.resource.contentType.matches('image/.*')));
+    }
+    // Every chat/room upload lands as exactly one flat filename segment under
+    // its prefix (chats/{chatId}/{timestamp}_{name}, see useMessageComposer.js)
+    // — never nested — so a single-segment wildcard is enough to let us regex
+    // the filename itself, which `{allPaths=**}` (a path list) couldn't do.
+    match /chats/{chatId}/{fileName} {
+      allow read: if request.auth != null && request.auth.uid in chatId.split('_');
+      allow write: if request.auth != null &&
+        request.auth.uid in chatId.split('_') && withinSizeLimit() && !isDangerousFile(fileName) &&
+        !firestore.exists(/databases/(default)/documents/blocks/$(chatId.split('_')[0])/list/$(chatId.split('_')[1])) &&
+        !firestore.exists(/databases/(default)/documents/blocks/$(chatId.split('_')[1])/list/$(chatId.split('_')[0]));
+    }
+    match /rooms/{roomId}/{fileName} {
+      allow read: if request.auth != null &&
+        (firestore.get(/databases/(default)/documents/rooms/$(roomId)).data.ownerUid == request.auth.uid ||
+         firestore.exists(/databases/(default)/documents/rooms/$(roomId)/members/$(request.auth.uid)));
+      allow write: if request.auth != null && withinSizeLimit() && !isDangerousFile(fileName) &&
+        (firestore.get(/databases/(default)/documents/rooms/$(roomId)).data.ownerUid == request.auth.uid ||
+         firestore.exists(/databases/(default)/documents/rooms/$(roomId)/members/$(request.auth.uid)));
+    }
+  }
+}

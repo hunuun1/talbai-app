@@ -11,15 +11,35 @@ service cloud.firestore {
     function isRoomMember(roomId) {
       return exists(/databases/$(database)/documents/rooms/$(roomId)/members/$(request.auth.uid));
     }
+    // moderationStatus / moderationReason are written only by the Cloud Vision
+    // Cloud Function (Admin SDK, bypasses rules). Clients may never set them on
+    // create, nor change them afterwards — otherwise a sender could mark their
+    // own photo "approved" and skip moderation entirely.
+    function noModerationFields() {
+      return !('moderationStatus' in request.resource.data) &&
+             !('moderationReason' in request.resource.data);
+    }
+    function moderationUnchanged() {
+      return request.resource.data.get('moderationStatus', null) == resource.data.get('moderationStatus', null) &&
+             request.resource.data.get('moderationReason', null) == resource.data.get('moderationReason', null);
+    }
 
     match /profiles/{userId} {
       allow read: if resource.data.private == false || request.auth.uid == userId;
       // Defense in depth alongside the client-side age gate — a numeric 18+ age and
       // an explicit ageVerified flag must be present on every profile write.
-      allow create, update: if request.auth != null && request.auth.uid == userId &&
+      // `role` is privileged (watchReplays trusts role == "admin"), so clients
+      // can never set or change it — grant admin only via the Firebase console
+      // or the Admin SDK.
+      allow create: if request.auth != null && request.auth.uid == userId &&
         request.resource.data.age is number && request.resource.data.age >= 18 &&
-        request.resource.data.ageVerified == true;
-      allow delete: if request.auth.uid == userId;
+        request.resource.data.ageVerified == true &&
+        !('role' in request.resource.data);
+      allow update: if request.auth != null && request.auth.uid == userId &&
+        request.resource.data.age is number && request.resource.data.age >= 18 &&
+        request.resource.data.ageVerified == true &&
+        request.resource.data.get('role', null) == resource.data.get('role', null);
+      allow delete: if request.auth != null && request.auth.uid == userId;
     }
 
     match /publicKeys/{userId} {
@@ -75,7 +95,7 @@ service cloud.firestore {
          resource.data.moderationStatus == 'approved');
       allow create: if request.auth != null &&
         request.auth.uid in chatId.split('_') && !isBlockedPair(chatId) &&
-        request.resource.data.from == request.auth.uid;
+        request.resource.data.from == request.auth.uid && noModerationFields();
       // Reactions are the one case where the OTHER participant needs write
       // access to your message — but only to touch their own key inside the
       // reactions map, never the message content itself. hasOnly(['reactions'])
@@ -84,7 +104,8 @@ service cloud.firestore {
       // someone else's text/photos.
       allow update: if request.auth != null &&
         request.auth.uid in chatId.split('_') && !isBlockedPair(chatId) &&
-        (resource.data.from == request.auth.uid ||
+        ((resource.data.from == request.auth.uid && request.resource.data.from == resource.data.from &&
+          moderationUnchanged()) ||
          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions']) &&
           request.resource.data.reactions.diff(resource.data.get('reactions', {})).affectedKeys().hasOnly([request.auth.uid])));
       allow delete: if request.auth != null &&
@@ -99,8 +120,21 @@ service cloud.firestore {
       // sides' chat lists, and a user can't write into someone else's subtree
       // otherwise. Can't be used to touch a chatIndex item for any chat the writer
       // isn't actually part of.
+      // The OTHER participant may only create the entry (when connecting) and
+      // keep the shared preview fields fresh — never touch the owner's own
+      // per-chat settings (lastOpenedAt, themeColor, …), and never while blocked.
       allow read: if request.auth != null && request.auth.uid == userId;
-      allow write: if request.auth != null && request.auth.uid in chatId.split('_');
+      allow write: if request.auth != null && request.auth.uid == userId &&
+        userId in chatId.split('_');
+      allow create: if request.auth != null && request.auth.uid != userId &&
+        request.auth.uid in chatId.split('_') && userId in chatId.split('_') &&
+        !isBlockedPair(chatId) &&
+        request.resource.data.keys().hasOnly(['name', 'avatar', 'otherId', 'last']) &&
+        request.resource.data.otherId == request.auth.uid;
+      allow update: if request.auth != null && request.auth.uid != userId &&
+        request.auth.uid in chatId.split('_') && userId in chatId.split('_') &&
+        !isBlockedPair(chatId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'avatar', 'last']);
     }
 
     match /chats/{chatId}/typing/{uid} {
@@ -133,8 +167,18 @@ service cloud.firestore {
       // Write-only crash log, same governance as reports. Allowed even signed-out
       // since crashes can happen before auth resolves (e.g. sign-in itself
       // failing) — minimal shape check just filters obvious junk writes.
+      // Shape is pinned to the fields the client actually sends, with size caps,
+      // so this can't be used as free general-purpose storage.
       allow create: if request.resource.data.message is string &&
-        request.resource.data.message.size() < 2000;
+        request.resource.data.message.size() < 2000 &&
+        request.resource.data.keys().hasOnly(['message', 'stack', 'componentStack', 'uid', 'path', 'userAgent', 'kind', 'ts']) &&
+        (!('stack' in request.resource.data) || (request.resource.data.stack is string && request.resource.data.stack.size() < 8000)) &&
+        (!('componentStack' in request.resource.data) || (request.resource.data.componentStack is string && request.resource.data.componentStack.size() < 8000)) &&
+        (!('path' in request.resource.data) || (request.resource.data.path is string && request.resource.data.path.size() < 500)) &&
+        (!('userAgent' in request.resource.data) || (request.resource.data.userAgent is string && request.resource.data.userAgent.size() < 500)) &&
+        (!('kind' in request.resource.data) || (request.resource.data.kind is string && request.resource.data.kind.size() < 100)) &&
+        (!('uid' in request.resource.data) || request.resource.data.uid == null ||
+         (request.auth != null && request.resource.data.uid == request.auth.uid));
       allow read, update, delete: if false;
     }
 
@@ -168,7 +212,7 @@ service cloud.firestore {
            !('moderationStatus' in resource.data) ||
            resource.data.moderationStatus == 'approved');
         allow create: if request.auth != null && (isRoomOwner(roomId) || isRoomMember(roomId)) &&
-          request.resource.data.from == request.auth.uid;
+          request.resource.data.from == request.auth.uid && noModerationFields();
         // Every "delete" in this app is actually a soft-delete update (sets
         // deleted: true, clears content, keeps a placeholder) — the room
         // owner's moderation path has to be an update rule for that reason,
@@ -180,7 +224,8 @@ service cloud.firestore {
         // sender) can touch the message, but only their own key inside
         // reactions, nothing else — same hasOnly() double-check pattern.
         allow update: if request.auth != null &&
-          ((resource.data.from == request.auth.uid && (isRoomOwner(roomId) || isRoomMember(roomId))) ||
+          ((resource.data.from == request.auth.uid && (isRoomOwner(roomId) || isRoomMember(roomId)) &&
+            request.resource.data.from == resource.data.from && moderationUnchanged()) ||
            (isRoomOwner(roomId) && request.resource.data.deleted == true &&
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(
               ['deleted', 'text', 'photoUrls', 'photoUrl', 'videoUrl', 'fileUrl', 'fileName', 'fileSize', 'fileType', 'audioUrl', 'audioDuration']
